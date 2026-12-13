@@ -2033,36 +2033,281 @@ Guadalajara vs Cruz Azul</span>
 </div>
 <script>
 (function () {
-  // Misma interaccion que el original: click en evento abre/cierra submenu; click en enlace no lo cierra.
-  document.addEventListener("DOMContentLoaded", function () {
-    if (window.jQuery) {
-      var $ = jQuery;
-      $(document).on("click", ".submenu-item", function (event) { event.stopPropagation(); });
-      $(document).on("click", ".toggle-submenu", function () {
-        var submenu = $(this).children("ul");
-        $(".toggle-submenu").not(this).children("ul").slideUp();
-        submenu.slideToggle();
-      });
-    } else {
-      document.querySelectorAll(".toggle-submenu").forEach(function (el) {
-        el.addEventListener("click", function () {
-          var ul = el.querySelector(":scope > ul");
-          if (ul) ul.style.display = (ul.style.display === "none" || !ul.style.display) ? "block" : "none";
-        });
-      });
+  var AGENDA_URL = "https://api.wqxag.com/diaries.json";
+  var IMG_URL = "https://img.wqxag.com";
+  var REFRESH_MIN_MS = 30000;
+  var REFRESH_RANDOM_MS = 15000;
+  var CACHE_FRESH_MS = 30000;
+  var REQUEST_TIMEOUT_MS = 10000;
+
+  var solicitudEnCurso = null;
+  var ultimoContenido = "";
+  var ultimaActualizacion = 0;
+  var temporizadorAgenda = null;
+
+  function obtenerAtributos(item) {
+    if (!item) return {};
+    return item.attributes || item;
+  }
+
+  function obtenerEmbeds(atributos) {
+    if (!atributos || !atributos.embeds) return [];
+    if (Array.isArray(atributos.embeds.data)) return atributos.embeds.data;
+    if (Array.isArray(atributos.embeds)) return atributos.embeds;
+    return [];
+  }
+
+  function completarUrlImagen(url) {
+    if (!url) return IMG_URL + "/uploads/sin_imagen_d36205f0e8.png";
+    if (url.indexOf("https://") === 0 || url.indexOf("http://") === 0) return url;
+    return IMG_URL + (url.charAt(0) === "/" ? url : "/" + url);
+  }
+
+  function obtenerImagenPais(atributos) {
+    var imagenPredeterminada = IMG_URL + "/uploads/sin_imagen_d36205f0e8.png";
+    var country = atributos && atributos.country;
+    if (!country) return imagenPredeterminada;
+    var posiblesImagenes = [
+      country.data && country.data.attributes && country.data.attributes.image && country.data.attributes.image.data && country.data.attributes.image.data.attributes && country.data.attributes.image.data.attributes.url,
+      country.data && country.data.attributes && country.data.attributes.image && country.data.attributes.image.url,
+      country.attributes && country.attributes.image && country.attributes.image.data && country.attributes.image.data.attributes && country.attributes.image.data.attributes.url,
+      country.attributes && country.attributes.image && country.attributes.image.url,
+      country.image && country.image.data && country.image.data.attributes && country.image.data.attributes.url,
+      country.image && country.image.url,
+      country.data && country.data.image && country.data.image.url
+    ];
+    for (var i = 0; i < posiblesImagenes.length; i++) {
+      var url = posiblesImagenes[i];
+      if (typeof url === "string" && url.length > 0) return completarUrlImagen(url);
     }
-    // Misma conversion de hora que el original: America/Lima -> hora local del navegador.
+    return imagenPredeterminada;
+  }
+
+  function obtenerHora(atributos) {
+    return (atributos && (atributos.diary_hour || atributos.hour || atributos.hora)) || "";
+  }
+
+  function obtenerDescripcion(atributos) {
+    return (atributos && (atributos.diary_description || atributos.description || atributos.title || atributos.nombre)) || "Evento deportivo";
+  }
+
+  function convertirHora(hora) {
+    if (!hora) return "--:--";
     try {
       var DateTime = window.luxon && luxon.DateTime;
-      if (!DateTime) return;
+      if (!DateTime) return hora.substring(0, 5);
+      var fechaHora;
+      if (hora.indexOf("T") !== -1 || hora.slice(-1) === "Z") {
+        fechaHora = DateTime.fromISO(hora, { zone: "America/Lima" });
+      } else {
+        fechaHora = DateTime.fromFormat(hora.substring(0, 8), "HH:mm:ss", { zone: "America/Lima" });
+        if (!fechaHora.isValid) {
+          fechaHora = DateTime.fromFormat(hora.substring(0, 5), "HH:mm", { zone: "America/Lima" });
+        }
+      }
+      if (!fechaHora.isValid) return hora.substring(0, 5);
+      return fechaHora.toLocal().toFormat("HH:mm");
+    } catch (error) {
+      return hora.substring(0, 5);
+    }
+  }
+
+  function formatearFecha(fecha) {
+    return new Date(fecha).toLocaleDateString("es-ES", { year: "numeric", month: "long", day: "numeric" });
+  }
+
+  function escaparHtml(valor) {
+    if (valor === null || valor === undefined) return "";
+    return String(valor)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#039;");
+  }
+
+  function crearHtmlEmbeds(embeds) {
+    if (!Array.isArray(embeds) || embeds.length === 0) {
+      return `<div class="submenu" style="padding-top:8px;"><li style="padding:0.5rem 0;width:100%;display:flex;align-items:center;list-style:none;color:#718096;font-family:Arial, Helvetica, sans-serif;font-size:15px;">Señal próximamente</li></div>`;
+    }
+    return embeds.map(function (embed, index) {
+      var ea = obtenerAtributos(embed);
+      var enlace = ea.embed_iframe || ea.url || ea.link || "#";
+      var nombre = ea.embed_name || ea.name || ea.nombre || "OP" + (index + 1);
+      return `<div class="submenu" style="padding-top:8px;"><a href="${escaparHtml(enlace)}" class="submenu-item" style="font-size:0.875rem;color:#4a5568;text-decoration:none;"><li style="padding:0.5rem 0;width:100%;display:flex;align-items:center;list-style:none;"><img src="https://img.icons8.com/?size=10&id=59862&format=png&color=000000" alt="Ver" width="10" height="10" loading="lazy" decoding="async" style="margin-right:0.5rem;"><span style="font-family:Arial, Helvetica, sans-serif;font-size:15px;">${escaparHtml(nombre)}</span></li></a></div>`;
+    }).join("");
+  }
+
+  function mostrarAgenda(resultado) {
+    var menuElement = document.getElementById("menu");
+    var titleAgendaElement = document.getElementById("title-agenda");
+    if (!menuElement) return false;
+    var eventos = Array.isArray(resultado) ? resultado : resultado && resultado.data;
+    if (!Array.isArray(eventos) || eventos.length === 0) return false;
+
+    var eventosOrdenados = eventos.slice().sort(function (a, b) {
+      return obtenerHora(obtenerAtributos(a)).localeCompare(obtenerHora(obtenerAtributos(b)));
+    });
+
+    var html = "";
+    eventosOrdenados.forEach(function (evento) {
+      var atributos = obtenerAtributos(evento);
+      var hora = obtenerHora(atributos);
+      var descripcion = obtenerDescripcion(atributos);
+      var imagen = obtenerImagenPais(atributos);
+      var embeds = obtenerEmbeds(atributos);
+      html += `<li class="toggle-submenu" style="padding:0.5rem;border-radius:0.5rem;cursor:pointer;list-style:none;display:block;"><div style="display:flex;align-items:center;justify-content:space-between;"><div style="display:flex;align-items:center;width:100%;"><time datetime="${escaparHtml(hora)}" data-hora="${escaparHtml(hora)}" style="width:3.5rem;min-width:3.5rem;text-align:center;font-weight:700;font-size:15px;font-family:Arial, Helvetica, sans-serif;">${escaparHtml(convertirHora(hora))}</time><img src="${escaparHtml(imagen)}" alt="" width="24" height="24" loading="lazy" decoding="async" style="margin-left:0.5rem;object-fit:cover;height:1.5rem;width:1.5rem;"><span style="flex:1;margin-left:1rem;text-align:left;font-weight:700;color:#2d3748;font-family:Arial, Helvetica, sans-serif;font-size:15px;">${escaparHtml(descripcion)}</span></div></div><ul style="margin-left:1rem;border-radius:0.5rem;display:none;">${crearHtmlEmbeds(embeds)}</ul></li>`;
+    });
+
+    if (!html) {
+      html = `<li style="padding:1rem;text-align:center;list-style:none;font-family:Arial, Helvetica, sans-serif;">No hay eventos disponibles.</li>`;
+    }
+
+    if (html !== ultimoContenido) {
+      menuElement.innerHTML = html;
+      ultimoContenido = html;
+    }
+
+    if (titleAgendaElement) {
+      titleAgendaElement.textContent = "Agenda - " + formatearFecha(new Date());
+    }
+    return true;
+  }
+
+  function obtenerFechaCache() {
+    var ahora = new Date();
+    var month = String(ahora.getMonth() + 1).padStart(2, "0");
+    var day = String(ahora.getDate()).padStart(2, "0");
+    return ahora.getFullYear() + "-" + month + "-" + day;
+  }
+
+  function obtenerClaveCache() {
+    return "agenda_cache_" + obtenerFechaCache() + "_" + encodeURIComponent(AGENDA_URL);
+  }
+
+  function guardarCache(resultado) {
+    try {
+      localStorage.setItem(obtenerClaveCache(), JSON.stringify({ timestamp: Date.now(), data: resultado }));
+    } catch (error) {}
+  }
+
+  function cargarCache() {
+    try {
+      var contenido = localStorage.getItem(obtenerClaveCache());
+      if (!contenido) return null;
+      var cache = JSON.parse(contenido);
+      if (!cache || !cache.data || !cache.timestamp) return null;
+      return cache;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function programarActualizacion() {
+    if (temporizadorAgenda) clearTimeout(temporizadorAgenda);
+    var retraso = REFRESH_MIN_MS + Math.floor(Math.random() * REFRESH_RANDOM_MS);
+    temporizadorAgenda = setTimeout(function () {
+      if (document.visibilityState === "visible") {
+        obtenerAgenda();
+      }
+      programarActualizacion();
+    }, retraso);
+  }
+
+  function obtenerAgenda() {
+    if (solicitudEnCurso) return solicitudEnCurso;
+    solicitudEnCurso = (async function () {
+      var controller = new AbortController();
+      var timeout = setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS);
+      try {
+        var response = await fetch(AGENDA_URL, {
+          method: "GET",
+          cache: "default",
+          credentials: "omit",
+          headers: { "Accept": "application/json" },
+          signal: controller.signal
+        });
+        if (!response.ok) throw new Error("Error HTTP " + response.status);
+        var resultado = await response.json();
+        var eventos = Array.isArray(resultado) ? resultado : resultado && resultado.data;
+        if (!Array.isArray(eventos) || eventos.length === 0) {
+          throw new Error("El JSON no contiene eventos válidos");
+        }
+        guardarCache(resultado);
+        ultimaActualizacion = Date.now();
+        mostrarAgenda(resultado);
+      } catch (error) {
+        console.error("Error al cargar la agenda:", error);
+        var cacheActual = cargarCache();
+        if (cacheActual && cacheActual.data) {
+          mostrarAgenda(cacheActual.data);
+          return;
+        }
+        // Sin cache se mantiene el respaldo estatico ya visible en la pagina.
+      } finally {
+        clearTimeout(timeout);
+        solicitudEnCurso = null;
+      }
+    })();
+    return solicitudEnCurso;
+  }
+
+  function convertirHorasEstaticas() {
+    try {
       document.querySelectorAll("[data-hora]").forEach(function (el) {
         var hora = el.getAttribute("data-hora") || "";
-        if (!hora) return;
-        var dt = DateTime.fromFormat(hora.substring(0, 8), "HH:mm:ss", { zone: "America/Lima" });
-        if (!dt.isValid) dt = DateTime.fromFormat(hora.substring(0, 5), "HH:mm", { zone: "America/Lima" });
-        if (dt.isValid) el.textContent = dt.toLocal().toFormat("HH:mm");
+        if (hora) el.textContent = convertirHora(hora);
       });
-    } catch (e) {}
+    } catch (error) {}
+  }
+
+  function iniciarAgenda() {
+    convertirHorasEstaticas();
+    var menuElement = document.getElementById("menu");
+    if (menuElement) ultimoContenido = menuElement.innerHTML;
+
+    var cache = cargarCache();
+    if (cache) {
+      if (mostrarAgenda(cache.data)) {
+        ultimaActualizacion = Number(cache.timestamp) || 0;
+      }
+    }
+
+    var cacheEsReciente = cache && Date.now() - cache.timestamp < CACHE_FRESH_MS;
+    if (!cacheEsReciente) {
+      obtenerAgenda();
+    }
+    programarActualizacion();
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // Delegacion: funciona tambien con el HTML insertado en vivo.
+    document.addEventListener("click", function (event) {
+      if (event.target && event.target.closest && event.target.closest(".submenu-item")) return;
+      var toggle = event.target && event.target.closest && event.target.closest(".toggle-submenu");
+      if (!toggle) return;
+      var submenu = toggle.querySelector(":scope > ul");
+      if (!submenu) return;
+      document.querySelectorAll(".toggle-submenu").forEach(function (el) {
+        if (el === toggle) return;
+        var ul = el.querySelector(":scope > ul");
+        if (!ul) return;
+        if (window.jQuery) { jQuery(ul).slideUp(); } else { ul.style.display = "none"; }
+      });
+      if (window.jQuery) { jQuery(submenu).slideToggle(); }
+      else { submenu.style.display = (submenu.style.display === "none" || !submenu.style.display) ? "block" : "none"; }
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - ultimaActualizacion >= CACHE_FRESH_MS) obtenerAgenda();
+    });
+
+    window.addEventListener("online", function () {
+      if (document.visibilityState === "visible") obtenerAgenda();
+    });
+
+    iniciarAgenda();
   });
 })();
 </script>
